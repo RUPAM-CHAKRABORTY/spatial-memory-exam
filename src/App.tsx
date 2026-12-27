@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Play,
   RotateCcw,
@@ -6,73 +6,64 @@ import {
   XCircle,
   AlertCircle,
   Brain,
-  Grid3X3,
   Zap,
   ShieldAlert,
-  ArrowRight,
+  ArrowDown,
   Flag,
   Trash2,
   Trophy,
   BarChart3,
+  Layers,
+  Flame,
+  Sparkles,
 } from 'lucide-react';
 
 // ============================================================================
 // CONSTANTS & TIMING CONFIGURATION
 // ============================================================================
-const GRID_ROWS = 4;
-const GRID_COLS = 5;
-const TOTAL_DOTS = GRID_ROWS * GRID_COLS; // 20 dots
+const TOTAL_DOTS = 20;
 const DOTS_PER_SERIES = 5;
 
-const DOT_BLINK_MS = 5000;      // 5 seconds
-const LOGIC_QUESTION_MS = 6000; // 6 seconds
-const RECALL_PHASE_MS = 10000;  // 10 seconds
+const DOT_BLINK_MS = 5000;       // 5 seconds per blinking dot
+const LOGIC_QUESTION_MS = 40000; // 40 seconds per Switch-Challenge question
+const RECALL_PHASE_MS = 10000;   // 10 seconds for final dot sequence recall
 
-const LOGIC_FEEDBACK_MS = 800;  // Brief pause on incorrect logic answer
+const LOGIC_FEEDBACK_MS = 800;   // Brief pause on incorrect logic answer
 const RECALL_FEEDBACK_MS = 1000; // Brief pause on imperfect recall
 
 const DURATION_PRESETS = [
-  { label: '15 Min (Exam)', minutes: 15 },
-  { label: '3 Min (Quick)', minutes: 3 },
-  { label: '1 Min (Test)', minutes: 1 },
+  { label: '30 Min (Official Exam)', minutes: 30 },
+  { label: '2 Min (Quick Test)', minutes: 2 },
 ];
+
+// The 4 base Switch-Challenge shapes
+const BASE_SHAPES = ['circle', 'triangle', 'square', 'cross'] as const;
 
 // ============================================================================
 // TYPES
 // ============================================================================
 type Screen = 'start' | 'exam' | 'results';
 type Phase = 'dot_blink' | 'logic_1' | 'logic_2' | 'recall';
+type Shape = (typeof BASE_SHAPES)[number];
+type HiddenPart = 'input' | 'code1' | 'code2' | 'output';
 
-interface SymmetryQuestion {
-  type: 'symmetry';
+interface DotPoint {
+  x: number;
+  y: number;
+}
+
+interface SwitchQuestion {
+  level: 1 | 2;
+  input: Shape[];
+  code1: number[];
+  code2: number[] | null;
+  output: Shape[];
+  hiddenPart: HiddenPart;
+  optionType: 'code' | 'shapes';
   prompt: string;
-  grid: boolean[];
-  options: string[];
+  options: (number[] | Shape[])[];
   correctIndex: number;
 }
-
-interface OddOneOutTile {
-  grid: boolean[];
-  isOdd: boolean;
-}
-
-interface OddOneOutQuestion {
-  type: 'odd_one_out';
-  prompt: string;
-  tiles: OddOneOutTile[];
-  options: string[];
-  correctIndex: number;
-}
-
-interface SequenceQuestion {
-  type: 'sequence';
-  prompt: string;
-  sequenceDisplay: string[];
-  options: string[];
-  correctIndex: number;
-}
-
-type LogicQuestion = SymmetryQuestion | OddOneOutQuestion | SequenceQuestion;
 
 type FeedbackState =
   | {
@@ -92,12 +83,14 @@ interface LogicResult {
   series: number;
   round: number;
   qNum: 1 | 2;
+  level: 1 | 2;
   status: 'correct' | 'incorrect' | 'not_marked';
   responseTimeMs: number | null;
 }
 
 interface SeriesResult {
   series: number;
+  dotPositions: DotPoint[];
   targetDots: number[];
   userSequence: number[];
   correctCount: number;
@@ -105,8 +98,17 @@ interface SeriesResult {
   timedOut: boolean;
 }
 
+interface LevelStats {
+  total: number;
+  correct: number;
+  incorrect: number;
+  notMarked: number;
+  accuracy: number;
+  avgSec: string;
+}
+
 // ============================================================================
-// HELPER FUNCTIONS: RANDOMIZATION & QUESTION GENERATORS
+// HELPER FUNCTIONS: RANDOMIZATION & 20-DOT CONSTELLATION GENERATOR
 // ============================================================================
 
 /**
@@ -124,7 +126,7 @@ function pickUniqueIndices(count: number, max: number): number[] {
 /**
  * Shuffles an array and returns a new copy.
  */
-function shuffleArray<T>(arr: T[]): T[] {
+function shuffleArray<T>(arr: readonly T[]): T[] {
   const copy = [...arr];
   for (let i = copy.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
@@ -134,215 +136,212 @@ function shuffleArray<T>(arr: T[]): T[] {
 }
 
 /**
- * Generator 1: Visual 4x4 Grid Vertical Symmetry Check
+ * Generates 20 non-overlapping dot coordinates (in percentages 10%..90%)
+ * using rejection sampling with subtle silhouette variations per series.
  */
-function generateSymmetryQuestion(): SymmetryQuestion {
-  const isSymmetrical = Math.random() < 0.5;
-  const grid: boolean[] = Array(16).fill(false);
+function generateRandomDotPattern(count = TOTAL_DOTS): DotPoint[] {
+  const silhouettes = ['constellation', 'ring_cluster', 'diamond_scatter'] as const;
+  const silhouette = silhouettes[Math.floor(Math.random() * silhouettes.length)];
 
-  // Fill left half (cols 0 and 1) randomly, ensuring at least 3 active cells
-  let activeLeft = 0;
-  for (let r = 0; r < 4; r++) {
-    for (let c = 0; c < 2; c++) {
-      if (Math.random() < 0.48) {
-        grid[r * 4 + c] = true;
-        grid[r * 4 + (3 - c)] = true;
-        activeLeft++;
+  const points: DotPoint[] = [];
+  let minDist = 14.2; // Safe spacing in percentage units
+  let attempts = 0;
+
+  while (points.length < count) {
+    attempts++;
+    // Gracefully relax spacing slightly if packing gets tight
+    if (attempts > 400 && minDist > 11.5) {
+      minDist -= 0.5;
+      attempts = 0;
+    }
+
+    let x: number;
+    let y: number;
+    if (silhouette === 'ring_cluster' && points.length < 12) {
+      // Biased toward an organic outer ring
+      const angle = Math.random() * Math.PI * 2;
+      const radius = 28 + Math.random() * 12;
+      x = 50 + Math.cos(angle) * radius;
+      y = 50 + Math.sin(angle) * radius;
+    } else if (silhouette === 'diamond_scatter') {
+      // Biased toward a diamond/polygon silhouette
+      const u = Math.random() * 2 - 1;
+      const v = Math.random() * 2 - 1;
+      if (Math.abs(u) + Math.abs(v) > 1.25) continue;
+      x = 50 + u * 38;
+      y = 50 + v * 38;
+    } else {
+      // Organic scattered constellation
+      x = 11 + Math.random() * 78;
+      y = 11 + Math.random() * 78;
+    }
+
+    // Clamp to safe padding [10, 90]
+    if (x < 10 || x > 90 || y < 10 || y > 90) continue;
+
+    let tooClose = false;
+    for (let i = 0; i < points.length; i++) {
+      const dx = points[i].x - x;
+      const dy = points[i].y - y;
+      if (Math.hypot(dx, dy) < minDist) {
+        tooClose = true;
+        break;
       }
     }
-  }
-  if (activeLeft < 3) {
-    // Guarantee visual richness
-    const fallbackCells: [number, number][] = [
-      [0, 0],
-      [1, 1],
-      [2, 0],
-      [3, 1],
-    ];
-    fallbackCells.forEach(([r, c]) => {
-      grid[r * 4 + c] = true;
-      grid[r * 4 + (3 - c)] = true;
-    });
-  }
 
-  if (!isSymmetrical) {
-    // Flip 1 or 2 cells on the right half to break vertical symmetry clearly
-    const flips = Math.random() < 0.5 ? 1 : 2;
-    const rightIndices = [2, 3, 6, 7, 10, 11, 14, 15];
-    const chosen = pickUniqueIndices(flips, rightIndices.length);
-    chosen.forEach((idx) => {
-      const cell = rightIndices[idx];
-      grid[cell] = !grid[cell];
-    });
-  }
-
-  return {
-    type: 'symmetry',
-    prompt: 'Is this 4×4 pattern vertically symmetrical?',
-    grid,
-    options: ['Yes', 'No'],
-    correctIndex: isSymmetrical ? 0 : 1,
-  };
-}
-
-/**
- * Generator 2: Odd-One-Out Pattern (4 mini 3x3 dot tiles)
- */
-function generateOddOneOutQuestion(): OddOneOutQuestion {
-  // Base patterns for 3x3 grids (indices 0..8)
-  const patternSets = [
-    {
-      name: 'diagonal',
-      normal: [0, 4, 8],
-      alt: [2, 4, 6],
-      odd: [0, 1, 2],
-    },
-    {
-      name: 'corners',
-      normal: [0, 2, 6, 8],
-      alt: [0, 2, 6, 8],
-      odd: [0, 2, 4, 6],
-    },
-    {
-      name: 'plus',
-      normal: [1, 3, 4, 5, 7],
-      alt: [1, 3, 4, 5, 7],
-      odd: [0, 2, 4, 6, 8],
-    },
-    {
-      name: 'count4',
-      normal: [0, 1, 3, 4],
-      alt: [4, 5, 7, 8],
-      odd: [0, 4, 8],
-    },
-    {
-      name: 'centerRow',
-      normal: [3, 4, 5],
-      alt: [1, 4, 7],
-      odd: [0, 2, 7],
-    },
-    {
-      name: 'L-shape',
-      normal: [0, 3, 6, 7],
-      alt: [2, 5, 8, 7],
-      odd: [0, 1, 2, 4],
-    },
-  ];
-
-  const chosenSet = patternSets[Math.floor(Math.random() * patternSets.length)];
-  const oddPosition = Math.floor(Math.random() * 4);
-
-  // Build 4 tiles: 3 follow the normal rule (with slight valid variation), 1 is the odd pattern
-  const tiles: OddOneOutTile[] = Array.from({ length: 4 }, (_, idx) => {
-    const activeCells =
-      idx === oddPosition
-        ? chosenSet.odd
-        : idx % 2 === 0
-        ? chosenSet.normal
-        : chosenSet.alt;
-    const grid: boolean[] = Array(9).fill(false);
-    activeCells.forEach((c) => (grid[c] = true));
-    return { grid, isOdd: idx === oddPosition };
-  });
-
-  return {
-    type: 'odd_one_out',
-    prompt: 'Select the odd pattern out:',
-    tiles,
-    options: ['Tile A', 'Tile B', 'Tile C', 'Tile D'],
-    correctIndex: oddPosition,
-  };
-}
-
-/**
- * Generator 3: Quick Sequence Completion (Numbers or Arrow Rotations)
- */
-function generateSequenceQuestion(): SequenceQuestion {
-  const useArrows = Math.random() < 0.35;
-
-  if (useArrows) {
-    const arrows = ['↑', '→', '↓', '←'];
-    const clockwise = Math.random() < 0.5;
-    const startIdx = Math.floor(Math.random() * 4);
-    const step = clockwise ? 1 : 3; // +1 or -1 mod 4
-
-    const seq: string[] = [];
-    for (let i = 0; i < 4; i++) {
-      seq.push(arrows[(startIdx + i * step) % 4]);
+    if (!tooClose) {
+      points.push({ x: Number(x.toFixed(2)), y: Number(y.toFixed(2)) });
     }
-    const answer = arrows[(startIdx + 4 * step) % 4];
-    const shuffledOptions = shuffleArray(arrows);
-    const correctIndex = shuffledOptions.indexOf(answer);
+  }
+
+  return points;
+}
+
+// ============================================================================
+// SWITCH-CHALLENGE (SHAPE PERMUTATION) ENGINE — OPTION A RULE
+// ============================================================================
+
+/**
+ * Generates all 24 permutations of an array.
+ */
+function getAllPermutations<T>(arr: readonly T[]): T[][] {
+  if (arr.length <= 1) return [[...arr]];
+  const result: T[][] = [];
+  for (let i = 0; i < arr.length; i++) {
+    const current = arr[i];
+    const remaining = [...arr.slice(0, i), ...arr.slice(i + 1)];
+    const perms = getAllPermutations(remaining);
+    for (const p of perms) {
+      result.push([current, ...p]);
+    }
+  }
+  return result;
+}
+
+const ALL_CODES: number[][] = getAllPermutations([1, 2, 3, 4]).filter(
+  (c) => c.join('') !== '1234' // Exclude trivial identity code
+);
+
+/**
+ * Applies a 1-based permutation code using Option A ("Take from position"):
+ * New position i takes the shape from old 1-based position code[i].
+ * Example: [Circle, Triangle, Square, Cross] + [2, 3, 1, 4]
+ *       => [Triangle, Square, Circle, Cross]
+ */
+function applyPermutation(shapes: Shape[], code: number[]): Shape[] {
+  return code.map((pos) => shapes[pos - 1]);
+}
+
+/**
+ * Builds 4 unique options (1 correct + 3 plausible distractors) for shape sequences.
+ */
+function buildShapeOptions(correctShapes: Shape[]): {
+  options: Shape[][];
+  correctIndex: number;
+} {
+  const correctKey = correctShapes.join(',');
+  const allPerms = getAllPermutations(BASE_SHAPES);
+  const distractors = shuffleArray(
+    allPerms.filter((p) => p.join(',') !== correctKey)
+  ).slice(0, 3);
+
+  const options = shuffleArray([correctShapes, ...distractors]);
+  const correctIndex = options.findIndex((o) => o.join(',') === correctKey);
+  return { options, correctIndex };
+}
+
+/**
+ * Builds 4 unique options (1 correct + 3 plausible distractors) for 4-digit codes.
+ */
+function buildCodeOptions(correctCode: number[]): {
+  options: number[][];
+  correctIndex: number;
+} {
+  const correctKey = correctCode.join('');
+  const distractors = shuffleArray(
+    ALL_CODES.filter((c) => c.join('') !== correctKey)
+  ).slice(0, 3);
+
+  const options = shuffleArray([correctCode, ...distractors]);
+  const correctIndex = options.findIndex((o) => o.join('') === correctKey);
+  return { options, correctIndex };
+}
+
+/**
+ * Generates an Adaptive Switch-Challenge question for Level 1 or Level 2.
+ */
+function generateSwitchQuestion(level: 1 | 2): SwitchQuestion {
+  // Randomized starting order of the 4 shapes on every question
+  const input = shuffleArray(BASE_SHAPES);
+  const code1 = ALL_CODES[Math.floor(Math.random() * ALL_CODES.length)];
+
+  if (level === 1) {
+    const output = applyPermutation(input, code1);
+    const hideTargets = ['input', 'code1', 'output'] as const;
+    const hiddenPart = hideTargets[Math.floor(Math.random() * hideTargets.length)];
+
+    const isCodeOption = hiddenPart === 'code1';
+    const { options, correctIndex } = isCodeOption
+      ? buildCodeOptions(code1)
+      : buildShapeOptions(hiddenPart === 'input' ? input : output);
+
+    const promptMap: Record<'input' | 'code1' | 'output', string> = {
+      input: 'Find the missing starting shape order:',
+      code1: 'Find the missing jumbling code:',
+      output: 'Find the resulting shape order:',
+    };
 
     return {
-      type: 'sequence',
-      prompt: 'What comes next in the rotation?',
-      sequenceDisplay: [...seq, '?'],
-      options: shuffledOptions,
+      level: 1,
+      input,
+      code1,
+      code2: null,
+      output,
+      hiddenPart,
+      optionType: isCodeOption ? 'code' : 'shapes',
+      prompt: promptMap[hiddenPart],
+      options,
       correctIndex,
     };
   }
 
-  // Number sequence: either constant step or increasing step
-  const isIncreasingStep = Math.random() < 0.45;
-  const seq: number[] = [];
-  let answer = 0;
+  // Level 2: Two-step chained permutation
+  const mid = applyPermutation(input, code1);
+  const remainingCodes = ALL_CODES.filter((c) => c.join('') !== code1.join(''));
+  const code2 = remainingCodes[Math.floor(Math.random() * remainingCodes.length)];
+  const output = applyPermutation(mid, code2);
 
-  if (isIncreasingStep) {
-    const start = Math.floor(Math.random() * 5) + 1;
-    const baseDiff = Math.floor(Math.random() * 3) + 1;
-    let curr = start;
-    seq.push(curr);
-    for (let i = 0; i < 3; i++) {
-      curr += baseDiff + i;
-      seq.push(curr);
-    }
-    answer = curr + baseDiff + 3;
-  } else {
-    const start = Math.floor(Math.random() * 12) + 2;
-    const diff = (Math.floor(Math.random() * 6) + 2) * (Math.random() < 0.25 ? -1 : 1);
-    const safeStart = diff < 0 ? start + Math.abs(diff) * 5 : start;
-    for (let i = 0; i < 4; i++) {
-      seq.push(safeStart + i * diff);
-    }
-    answer = safeStart + 4 * diff;
-  }
+  const hideTargets = ['input', 'code1', 'code2', 'output'] as const;
+  const hiddenPart = hideTargets[Math.floor(Math.random() * hideTargets.length)];
+  const isCodeOption = hiddenPart === 'code1' || hiddenPart === 'code2';
 
-  // Build 3 unique distractors close to the answer
-  const distractorSet = new Set<number>([answer]);
-  const offsets = [-3, -2, -1, 1, 2, 3, 4, -4];
-  while (distractorSet.size < 4) {
-    const offset = offsets[Math.floor(Math.random() * offsets.length)];
-    const candidate = answer + offset;
-    if (candidate >= 0) distractorSet.add(candidate);
-  }
-  const options = shuffleArray(Array.from(distractorSet).map(String));
-  const correctIndex = options.indexOf(String(answer));
+  const { options, correctIndex } = isCodeOption
+    ? buildCodeOptions(hiddenPart === 'code1' ? code1 : code2)
+    : buildShapeOptions(hiddenPart === 'input' ? input : output);
+
+  const promptMap: Record<HiddenPart, string> = {
+    input: 'Find the missing starting shape order (2-step):',
+    code1: 'Find the missing 1st jumbling code:',
+    code2: 'Find the missing 2nd jumbling code:',
+    output: 'Find the final resulting shape order (2-step):',
+  };
 
   return {
-    type: 'sequence',
-    prompt: 'Complete the number pattern:',
-    sequenceDisplay: [...seq.map(String), '?'],
+    level: 2,
+    input,
+    code1,
+    code2,
+    output,
+    hiddenPart,
+    optionType: isCodeOption ? 'code' : 'shapes',
+    prompt: promptMap[hiddenPart],
     options,
     correctIndex,
   };
 }
 
 /**
- * Generates a balanced, varied logic question.
- */
-function generateLogicQuestion(lastType: LogicQuestion['type'] | null = null): LogicQuestion {
-  const types: LogicQuestion['type'][] = ['symmetry', 'odd_one_out', 'sequence'];
-  const filtered = lastType ? types.filter((t) => t !== lastType) : types;
-  const chosen = filtered[Math.floor(Math.random() * filtered.length)];
-
-  if (chosen === 'symmetry') return generateSymmetryQuestion();
-  if (chosen === 'odd_one_out') return generateOddOneOutQuestion();
-  return generateSequenceQuestion();
-}
-
-/**
- * Formats seconds into MM:SS
+ * Formats seconds into MM:SS.
  */
 function formatMMSS(totalSeconds: number): string {
   const clamped = Math.max(0, Math.ceil(totalSeconds));
@@ -352,15 +351,93 @@ function formatMMSS(totalSeconds: number): string {
 }
 
 // ============================================================================
+// SHAPE SVG RENDERER (HIGH CONTRAST ON WHITE)
+// ============================================================================
+function ShapeIcon({ shape, size = 32 }: { shape: Shape; size?: number }) {
+  switch (shape) {
+    case 'circle':
+      return (
+        <svg width={size} height={size} viewBox="0 0 36 36" aria-label="Orange Circle">
+          <circle cx="18" cy="18" r="13.5" fill="#f97316" stroke="#ea580c" strokeWidth="1.5" />
+        </svg>
+      );
+    case 'triangle':
+      return (
+        <svg width={size} height={size} viewBox="0 0 36 36" aria-label="Yellow Triangle">
+          <polygon
+            points="18,4 33,30 3,30"
+            fill="#eab308"
+            stroke="#ca8a04"
+            strokeWidth="2"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case 'square':
+      return (
+        <svg width={size} height={size} viewBox="0 0 36 36" aria-label="Blue Square">
+          <rect
+            x="5.5"
+            y="5.5"
+            width="25"
+            height="25"
+            rx="3.5"
+            fill="#2563eb"
+            stroke="#1d4ed8"
+            strokeWidth="1.5"
+          />
+        </svg>
+      );
+    case 'cross':
+      return (
+        <svg width={size} height={size} viewBox="0 0 36 36" aria-label="Green Cross">
+          <path
+            d="M14 4.5 H22 V14 H31.5 V22 H22 V31.5 H14 V22 H4.5 V14 H14 Z"
+            fill="#16a34a"
+            stroke="#15803d"
+            strokeWidth="1.5"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+  }
+}
+
+function ShapeRow({
+  shapes,
+  size = 32,
+  showIndices = false,
+}: {
+  shapes: readonly Shape[];
+  size?: number;
+  showIndices?: boolean;
+}) {
+  return (
+    <div className="flex items-center justify-center gap-3 sm:gap-4">
+      {shapes.map((shape, idx) => (
+        <div key={idx} className="flex flex-col items-center gap-1">
+          <ShapeIcon shape={shape} size={size} />
+          {showIndices && (
+            <span className="text-[11px] font-bold text-slate-400 font-mono">
+              {idx + 1}
+            </span>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ============================================================================
 // MAIN APPLICATION COMPONENT
 // ============================================================================
 export default function App() {
   // Screen & Configuration
   const [screen, setScreen] = useState<Screen>('start');
-  const [durationMinutes, setDurationMinutes] = useState<number>(15);
+  const [durationMinutes, setDurationMinutes] = useState<number>(30);
 
   // Global Exam Timer
-  const [globalTimeLeftSec, setGlobalTimeLeftSec] = useState<number>(15 * 60);
+  const [globalTimeLeftSec, setGlobalTimeLeftSec] = useState<number>(30 * 60);
   const examEndTimeRef = useRef<number | null>(null);
   const examActiveRef = useRef<boolean>(false);
 
@@ -368,9 +445,14 @@ export default function App() {
   const [seriesNumber, setSeriesNumber] = useState<number>(1);
   const [phase, setPhase] = useState<Phase>('dot_blink');
   const [roundIndex, setRoundIndex] = useState<number>(0); // 0..4
+  const [dotPositions, setDotPositions] = useState<DotPoint[]>([]); // 20 {x, y} coords fixed for current series
   const [targetDots, setTargetDots] = useState<number[]>([]);
-  const [currentQuestion, setCurrentQuestion] = useState<LogicQuestion | null>(null);
+  const [currentQuestion, setCurrentQuestion] = useState<SwitchQuestion | null>(null);
   const [userRecallSequence, setUserRecallSequence] = useState<number[]>([]);
+
+  // Adaptive Difficulty State
+  const [currentLevel, setCurrentLevel] = useState<1 | 2>(1); // 1 or 2
+  const [correctStreak, setCorrectStreak] = useState<number>(0);
 
   // Step Timer State
   const [stepTimeLeftMs, setStepTimeLeftMs] = useState<number>(DOT_BLINK_MS);
@@ -378,7 +460,7 @@ export default function App() {
   const stepStartTimeRef = useRef<number | null>(null);
   const stepDurationRef = useRef<number>(DOT_BLINK_MS);
 
-  // Feedback / Lock State (pauses step timer briefly on incorrect answers)
+  // Feedback / Lock State
   const [feedbackState, setFeedbackState] = useState<FeedbackState>(null);
   const feedbackTimeoutRef = useRef<number | null>(null);
   const isLockedRef = useRef<boolean>(false);
@@ -392,16 +474,22 @@ export default function App() {
     seriesNumber: number;
     phase: Phase;
     roundIndex: number;
+    dotPositions: DotPoint[];
     targetDots: number[];
-    currentQuestion: LogicQuestion | null;
+    currentQuestion: SwitchQuestion | null;
     userRecallSequence: number[];
+    currentLevel: 1 | 2;
+    correctStreak: number;
   }>({
     seriesNumber: 1,
     phase: 'dot_blink',
     roundIndex: 0,
+    dotPositions: [],
     targetDots: [],
     currentQuestion: null,
     userRecallSequence: [],
+    currentLevel: 1,
+    correctStreak: 0,
   });
 
   useEffect(() => {
@@ -409,11 +497,24 @@ export default function App() {
       seriesNumber,
       phase,
       roundIndex,
+      dotPositions,
       targetDots,
       currentQuestion,
       userRecallSequence,
+      currentLevel,
+      correctStreak,
     };
-  }, [seriesNumber, phase, roundIndex, targetDots, currentQuestion, userRecallSequence]);
+  }, [
+    seriesNumber,
+    phase,
+    roundIndex,
+    dotPositions,
+    targetDots,
+    currentQuestion,
+    userRecallSequence,
+    currentLevel,
+    correctStreak,
+  ]);
 
   // --------------------------------------------------------------------------
   // CLEANUP HELPERS
@@ -446,11 +547,14 @@ export default function App() {
   const startNewSeries = useCallback(
     (nextSeriesNum: number) => {
       if (!examActiveRef.current) return;
-      const newDots = pickUniqueIndices(DOTS_PER_SERIES, TOTAL_DOTS);
+      const newPattern = generateRandomDotPattern(TOTAL_DOTS);
+      const newTargets = pickUniqueIndices(DOTS_PER_SERIES, TOTAL_DOTS);
+
       isLockedRef.current = false;
       setFeedbackState(null);
       setSeriesNumber(nextSeriesNum);
-      setTargetDots(newDots);
+      setDotPositions(newPattern);
+      setTargetDots(newTargets);
       setRoundIndex(0);
       setUserRecallSequence([]);
       setCurrentQuestion(null);
@@ -460,33 +564,37 @@ export default function App() {
     [startStepTimer]
   );
 
-  const advanceAfterLogic = useCallback(() => {
-    if (!examActiveRef.current) return;
-    const { phase: curPhase, roundIndex: curRound, currentQuestion: curQ } = stateRef.current;
+  const advanceAfterLogic = useCallback(
+    (nextLevelOverride: 1 | 2 | null = null) => {
+      if (!examActiveRef.current) return;
+      const { phase: curPhase, roundIndex: curRound, currentLevel: curLvl } = stateRef.current;
+      const levelToUse: 1 | 2 = nextLevelOverride !== null ? nextLevelOverride : curLvl;
 
-    isLockedRef.current = false;
-    setFeedbackState(null);
+      isLockedRef.current = false;
+      setFeedbackState(null);
 
-    if (curPhase === 'logic_1') {
-      const nextQ = generateLogicQuestion(curQ?.type ?? null);
-      setCurrentQuestion(nextQ);
-      setPhase('logic_2');
-      startStepTimer(LOGIC_QUESTION_MS);
-    } else if (curPhase === 'logic_2') {
-      if (curRound < DOTS_PER_SERIES - 1) {
-        setRoundIndex(curRound + 1);
-        setCurrentQuestion(null);
-        setPhase('dot_blink');
-        startStepTimer(DOT_BLINK_MS);
-      } else {
-        // All 5 rounds done -> enter 10s Recall Phase
-        setCurrentQuestion(null);
-        setUserRecallSequence([]);
-        setPhase('recall');
-        startStepTimer(RECALL_PHASE_MS);
+      if (curPhase === 'logic_1') {
+        const nextQ = generateSwitchQuestion(levelToUse);
+        setCurrentQuestion(nextQ);
+        setPhase('logic_2');
+        startStepTimer(LOGIC_QUESTION_MS);
+      } else if (curPhase === 'logic_2') {
+        if (curRound < DOTS_PER_SERIES - 1) {
+          setRoundIndex(curRound + 1);
+          setCurrentQuestion(null);
+          setPhase('dot_blink');
+          startStepTimer(DOT_BLINK_MS);
+        } else {
+          // All 5 rounds done -> enter 10s Recall Phase on the EXACT SAME 20-dot pattern
+          setCurrentQuestion(null);
+          setUserRecallSequence([]);
+          setPhase('recall');
+          startStepTimer(RECALL_PHASE_MS);
+        }
       }
-    }
-  }, [startStepTimer]);
+    },
+    [startStepTimer]
+  );
 
   const handleStepTimeout = useCallback(() => {
     if (!examActiveRef.current || isLockedRef.current) return;
@@ -494,28 +602,33 @@ export default function App() {
       seriesNumber: curSeries,
       phase: curPhase,
       roundIndex: curRound,
+      dotPositions: curDotPositions,
       targetDots: curTargetDots,
       userRecallSequence: curUserSeq,
+      currentLevel: curLvl,
     } = stateRef.current;
 
     if (curPhase === 'dot_blink') {
-      const nextQ = generateLogicQuestion(null);
+      const nextQ = generateSwitchQuestion(curLvl);
       setCurrentQuestion(nextQ);
       setPhase('logic_1');
       startStepTimer(LOGIC_QUESTION_MS);
     } else if (curPhase === 'logic_1' || curPhase === 'logic_2') {
-      // Mark as "Not Marked" and advance immediately
+      // Timeout -> Not Marked (0 pts), reset streak and drop to Level 1
       setLogicResults((prev) => [
         ...prev,
         {
           series: curSeries,
           round: curRound + 1,
           qNum: curPhase === 'logic_1' ? 1 : 2,
+          level: curLvl,
           status: 'not_marked',
           responseTimeMs: null,
         },
       ]);
-      advanceAfterLogic();
+      setCorrectStreak(0);
+      setCurrentLevel(1);
+      advanceAfterLogic(1);
     } else if (curPhase === 'recall') {
       // Score partial credit for whatever dots were mapped in exact positions
       let correctCount = 0;
@@ -530,6 +643,7 @@ export default function App() {
         ...prev,
         {
           series: curSeries,
+          dotPositions: [...curDotPositions],
           targetDots: [...curTargetDots],
           userSequence: [...curUserSeq],
           correctCount,
@@ -596,6 +710,8 @@ export default function App() {
     setGlobalTimeLeftSec(durationMinutes * 60);
     setLogicResults([]);
     setSeriesResults([]);
+    setCurrentLevel(1);
+    setCorrectStreak(0);
     setScreen('exam');
     startNewSeries(1);
   };
@@ -617,16 +733,22 @@ export default function App() {
         series: seriesNumber,
         round: roundIndex + 1,
         qNum: phase === 'logic_1' ? 1 : 2,
+        level: currentQuestion.level,
         status: isCorrect ? 'correct' : 'incorrect',
         responseTimeMs,
       },
     ]);
 
     if (isCorrect) {
-      // Advance immediately on correct answer
-      advanceAfterLogic();
+      const nextStreak = correctStreak + 1;
+      const nextLevel: 1 | 2 = nextStreak >= 2 ? 2 : 1;
+      setCorrectStreak(nextStreak);
+      setCurrentLevel(nextLevel);
+      advanceAfterLogic(nextLevel);
     } else {
-      // Pause step timer and show brief incorrect feedback
+      // Incorrect -> reset streak & drop to Level 1, show brief red feedback
+      setCorrectStreak(0);
+      setCurrentLevel(1);
       setFeedbackState({
         type: 'logic_incorrect',
         selectedIndex: optionIndex,
@@ -634,7 +756,7 @@ export default function App() {
       });
       clearFeedbackTimeout();
       feedbackTimeoutRef.current = window.setTimeout(() => {
-        advanceAfterLogic();
+        advanceAfterLogic(1);
       }, LOGIC_FEEDBACK_MS);
     }
   };
@@ -648,7 +770,6 @@ export default function App() {
     setUserRecallSequence(nextSeq);
 
     if (nextSeq.length === DOTS_PER_SERIES) {
-      // Auto-submit once 5 dots are selected
       isLockedRef.current = true;
 
       let correctCount = 0;
@@ -662,6 +783,7 @@ export default function App() {
         ...prev,
         {
           series: seriesNumber,
+          dotPositions: [...dotPositions],
           targetDots: [...targetDots],
           userSequence: [...nextSeq],
           correctCount,
@@ -671,10 +793,10 @@ export default function App() {
       ]);
 
       if (correctCount === DOTS_PER_SERIES) {
-        // Perfect 5/5 -> immediately start next series
+        // Perfect 5/5 -> immediately start next series with a new random 20-dot pattern
         startNewSeries(seriesNumber + 1);
       } else {
-        // Show brief visual feedback (green/red rings) for 1000ms
+        // Brief 1s visual feedback before next series
         setFeedbackState({
           type: 'recall_feedback',
           correctCount,
@@ -695,7 +817,7 @@ export default function App() {
   };
 
   // --------------------------------------------------------------------------
-  // COMPUTED METRICS FOR RESULTS SCREEN
+  // COMPUTED METRICS (LIVE & RESULTS)
   // --------------------------------------------------------------------------
   const totalDotPoints = seriesResults.reduce((acc, s) => acc + s.correctCount, 0);
   const totalPossibleDotPoints = seriesResults.length * DOTS_PER_SERIES;
@@ -708,93 +830,110 @@ export default function App() {
   const logicTotal = logicResults.length;
   const logicAccuracy = logicTotal > 0 ? Math.round((logicCorrect / logicTotal) * 100) : 0;
 
-  const answeredLogic = logicResults.filter(
-    (q): q is LogicResult & { responseTimeMs: number } => q.responseTimeMs !== null
-  );
-  const avgResponseSec =
-    answeredLogic.length > 0
-      ? (
-          answeredLogic.reduce((acc, q) => acc + q.responseTimeMs, 0) /
-          answeredLogic.length /
-          1000
-        ).toFixed(2)
-      : '0.00';
+  // Level 1 vs Level 2 Breakdown
+  const computeLevelStats = (lvl: 1 | 2): LevelStats => {
+    const subset = logicResults.filter((q) => q.level === lvl);
+    const correct = subset.filter((q) => q.status === 'correct').length;
+    const incorrect = subset.filter((q) => q.status === 'incorrect').length;
+    const notMarked = subset.filter((q) => q.status === 'not_marked').length;
+    const total = subset.length;
+    const accuracy = total > 0 ? Math.round((correct / total) * 100) : 0;
+    const answered = subset.filter(
+      (q): q is LogicResult & { responseTimeMs: number } => q.responseTimeMs !== null
+    );
+    const avgSec =
+      answered.length > 0
+        ? (answered.reduce((acc, q) => acc + q.responseTimeMs, 0) / answered.length / 1000).toFixed(1)
+        : '0.0';
+    return { total, correct, incorrect, notMarked, accuracy, avgSec };
+  };
+
+  const level1Stats = computeLevelStats(1);
+  const level2Stats = computeLevelStats(2);
 
   const totalCombinedScore = totalDotPoints + logicCorrect;
   const totalPossibleCombined = totalPossibleDotPoints + logicTotal;
 
   // --------------------------------------------------------------------------
-  // RENDER: START SCREEN
+  // RENDER: START SCREEN (CLEAN WHITE THEME)
   // --------------------------------------------------------------------------
   if (screen === 'start') {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4 sm:p-6">
-        <div className="w-full max-w-2xl bg-slate-900/90 border border-slate-800 rounded-2xl shadow-2xl p-6 sm:p-8 space-y-6">
+      <div className="min-h-screen bg-white text-slate-900 flex items-center justify-center p-4 sm:p-6">
+        <div className="w-full max-w-2xl bg-white border border-slate-200 rounded-2xl shadow-lg shadow-slate-200/60 p-6 sm:p-8 space-y-6">
           {/* Header */}
-          <div className="flex items-center gap-3">
-            <div className="p-3 rounded-xl bg-cyan-500/15 border border-cyan-500/30 text-cyan-400">
+          <div className="flex items-center gap-3.5">
+            <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-600">
               <Brain className="w-7 h-7" />
             </div>
             <div>
-              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">
-                Spatial Memory &amp; Logic Assessment
+              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
+                Spatial Memory &amp; Switch-Challenge
               </h1>
-              <p className="text-slate-400 text-sm mt-0.5">
-                Continuous dual-task cognitive span evaluation
+              <p className="text-slate-600 text-sm mt-0.5">
+                30-minute adaptive dual-task cognitive assessment
               </p>
             </div>
           </div>
 
           {/* Rules Grid */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="bg-slate-950/70 border border-slate-800/80 rounded-xl p-4 flex items-start gap-3">
-              <Grid3X3 className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 flex items-start gap-3">
+              <Sparkles className="w-5 h-5 text-indigo-600 shrink-0 mt-0.5" />
               <div>
-                <h3 className="font-semibold text-sm text-slate-200">5s Dot Blink (×5)</h3>
-                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                  Watch 1 blinking dot on a 20-dot (4×5) grid for 5 seconds and memorize its position.
+                <h3 className="font-semibold text-sm text-slate-900">5s Random Dot Pattern (×5)</h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Each series generates a unique 20-dot constellation. Memorize 5 blinking dots (5s each) — the layout stays identical until recall finishes.
                 </p>
               </div>
             </div>
 
-            <div className="bg-slate-950/70 border border-slate-800/80 rounded-xl p-4 flex items-start gap-3">
-              <Zap className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 flex items-start gap-3">
+              <Zap className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
               <div>
-                <h3 className="font-semibold text-sm text-slate-200">Two 6s Logic Questions</h3>
-                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                  After each dot, solve 2 rapid pattern questions (6s each). Unanswered questions are marked <span className="text-slate-300 font-medium">Not Marked</span>.
+                <h3 className="font-semibold text-sm text-slate-900">Two 40s Switch Puzzles</h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  After each dot, solve 2 shape-permutation puzzles (40s each). Two consecutive correct answers unlock 2-step Level 2 puzzles.
                 </p>
               </div>
             </div>
 
-            <div className="bg-slate-950/70 border border-slate-800/80 rounded-xl p-4 flex items-start gap-3">
-              <Clock className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 flex items-start gap-3">
+              <Clock className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
               <div>
-                <h3 className="font-semibold text-sm text-slate-200">10s Exact-Order Recall</h3>
-                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                  After 5 dots, map them in the exact order they blinked within 10 seconds. Partial credit (+1 per exact position).
+                <h3 className="font-semibold text-sm text-slate-900">10s Exact-Order Recall</h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Map the 5 blinked dots in exact order within 10s on the same constellation (+1 partial credit per exact position).
                 </p>
               </div>
             </div>
 
-            <div className="bg-slate-950/70 border border-slate-800/80 rounded-xl p-4 flex items-start gap-3">
-              <ShieldAlert className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 flex items-start gap-3">
+              <ShieldAlert className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
               <div>
-                <h3 className="font-semibold text-sm text-slate-200">Strictly Forward-Only</h3>
-                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                  No going back. Series loop continuously until the global exam timer hits 00:00.
+                <h3 className="font-semibold text-sm text-slate-900">Strictly Forward-Only</h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  No going back. Unanswered questions auto-advance as <span className="font-semibold text-slate-800">Not Marked</span>. Series loop until 00:00.
                 </p>
               </div>
             </div>
           </div>
 
+          {/* Shape Legend */}
+          <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+              Switch Shapes (Randomized Order)
+            </span>
+            <ShapeRow shapes={BASE_SHAPES} size={26} />
+          </div>
+
           {/* Duration Selector */}
-          <div className="bg-slate-950/60 border border-slate-800 rounded-xl p-4">
+          <div className="bg-slate-50 border border-slate-200 rounded-xl p-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
-                <span className="text-sm font-semibold text-slate-200">Exam Duration</span>
-                <p className="text-xs text-slate-400">
-                  Use 1 Min or 3 Min presets to test the full loop and score report quickly.
+                <span className="text-sm font-semibold text-slate-900">Exam Duration</span>
+                <p className="text-xs text-slate-600">
+                  Choose Official 30-Min Exam or 2-Min Quick Test.
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -804,10 +943,10 @@ export default function App() {
                     <button
                       key={preset.minutes}
                       onClick={() => setDurationMinutes(preset.minutes)}
-                      className={`px-3 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                      className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer border ${
                         active
-                          ? 'bg-cyan-500 text-slate-950 shadow-lg shadow-cyan-500/20'
-                          : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                          : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
                       }`}
                     >
                       {preset.label}
@@ -821,7 +960,7 @@ export default function App() {
           {/* Start Button */}
           <button
             onClick={handleStartExam}
-            className="w-full py-4 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-500 hover:from-cyan-400 hover:to-blue-400 text-slate-950 font-bold text-lg flex items-center justify-center gap-2 shadow-lg shadow-cyan-500/20 transition-all active:scale-[0.99] cursor-pointer"
+            className="w-full py-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-lg flex items-center justify-center gap-2 shadow-md shadow-indigo-600/20 transition-all active:scale-[0.99] cursor-pointer"
           >
             <Play className="w-5 h-5 fill-current" />
             Start {durationMinutes}-Minute Exam
@@ -832,28 +971,28 @@ export default function App() {
   }
 
   // --------------------------------------------------------------------------
-  // RENDER: RESULTS SCREEN
+  // RENDER: RESULTS SCREEN (CLEAN WHITE THEME)
   // --------------------------------------------------------------------------
   if (screen === 'results') {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 p-4 sm:p-8 flex justify-center">
+      <div className="min-h-screen bg-white text-slate-900 p-4 sm:p-8 flex justify-center">
         <div className="w-full max-w-4xl space-y-6">
           {/* Header */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-900 border border-slate-800 rounded-2xl p-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-50 border border-slate-200 rounded-2xl p-6 shadow-sm">
             <div className="flex items-center gap-4">
-              <div className="p-3.5 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-400">
+              <div className="p-3.5 rounded-xl bg-amber-100 border border-amber-200 text-amber-600">
                 <Trophy className="w-8 h-8" />
               </div>
               <div>
-                <h1 className="text-2xl sm:text-3xl font-bold text-white">Exam Complete</h1>
-                <p className="text-slate-400 text-sm">
-                  {durationMinutes}-minute dual-task assessment summary
+                <h1 className="text-2xl sm:text-3xl font-bold text-slate-900">Exam Complete</h1>
+                <p className="text-slate-600 text-sm">
+                  {durationMinutes}-minute Spatial Memory &amp; Adaptive Switch-Challenge Summary
                 </p>
               </div>
             </div>
             <button
               onClick={() => setScreen('start')}
-              className="px-5 py-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 transition-all cursor-pointer"
+              className="px-5 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm flex items-center justify-center gap-2 transition-all shadow-sm cursor-pointer"
             >
               <RotateCcw className="w-4 h-4" />
               Restart Exam
@@ -862,117 +1001,154 @@ export default function App() {
 
           {/* Top KPI Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
-              <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
+              <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
                 Total Combined Score
               </p>
               <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-4xl font-extrabold text-cyan-400">
+                <span className="text-4xl font-extrabold text-indigo-600">
                   {totalCombinedScore}
                 </span>
-                <span className="text-slate-500 font-semibold">/ {totalPossibleCombined}</span>
+                <span className="text-slate-400 font-semibold">/ {totalPossibleCombined}</span>
               </div>
-              <p className="text-xs text-slate-400 mt-2">
+              <p className="text-xs text-slate-600 mt-2">
                 {seriesResults.length} full series completed
               </p>
             </div>
 
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
-              <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
+              <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
                 Dot Sequence Recall
               </p>
               <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-4xl font-extrabold text-emerald-400">
+                <span className="text-4xl font-extrabold text-emerald-600">
                   {totalDotPoints}
                 </span>
-                <span className="text-slate-500 font-semibold">/ {totalPossibleDotPoints}</span>
+                <span className="text-slate-400 font-semibold">/ {totalPossibleDotPoints}</span>
               </div>
-              <div className="mt-2 flex items-center gap-3 text-xs text-slate-400">
-                <span>Perfect 5/5: <strong className="text-slate-200">{perfectSeriesCount}</strong></span>
+              <div className="mt-2 flex items-center gap-3 text-xs text-slate-600">
+                <span>
+                  Perfect 5/5: <strong className="text-slate-900">{perfectSeriesCount}</strong>
+                </span>
                 <span>•</span>
-                <span>Not Marked: <strong className="text-amber-400">{totalNotMarkedDotSlots}</strong></span>
+                <span>
+                  Not Marked: <strong className="text-amber-600">{totalNotMarkedDotSlots}</strong>
+                </span>
               </div>
             </div>
 
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
-              <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                Logic Questions
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
+              <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                Overall Logic Accuracy
               </p>
               <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-4xl font-extrabold text-blue-400">
-                  {logicAccuracy}%
-                </span>
+                <span className="text-4xl font-extrabold text-blue-600">{logicAccuracy}%</span>
                 <span className="text-slate-500 text-sm font-medium">
                   ({logicCorrect}/{logicTotal})
                 </span>
               </div>
-              <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
-                <span className="text-emerald-400">✓ {logicCorrect}</span>
-                <span className="text-rose-400">✗ {logicIncorrect}</span>
-                <span className="text-amber-400">⊘ {logicNotMarked} Not Marked</span>
-                <span>• Avg {avgResponseSec}s</span>
+              <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
+                <span className="text-emerald-600 font-semibold">✓ {logicCorrect}</span>
+                <span className="text-rose-600 font-semibold">✗ {logicIncorrect}</span>
+                <span className="text-amber-600 font-semibold">⊘ {logicNotMarked} Not Marked</span>
               </div>
             </div>
           </div>
 
-          {/* Series-by-Series Review */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6">
+          {/* Level 1 vs Level 2 Adaptive Breakdown */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {[
+              { label: 'Level 1 (Single-Step Switch)', stats: level1Stats, badge: 'bg-blue-50 text-blue-700 border-blue-200' },
+              { label: 'Level 2 (Two-Step Chained)', stats: level2Stats, badge: 'bg-purple-50 text-purple-700 border-purple-200' },
+            ].map(({ label, stats, badge }) => (
+              <div key={label} className="bg-slate-50 border border-slate-200 rounded-2xl p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className={`px-2.5 py-1 rounded-lg border text-xs font-bold ${badge}`}>
+                    {label}
+                  </span>
+                  <span className="text-sm font-bold text-slate-900">{stats.accuracy}% Accuracy</span>
+                </div>
+                <div className="grid grid-cols-4 gap-2 text-center">
+                  <div className="bg-white border border-slate-200 rounded-lg p-2">
+                    <div className="text-lg font-bold text-emerald-600">{stats.correct}</div>
+                    <div className="text-[10px] uppercase text-slate-500 font-semibold">Correct</div>
+                  </div>
+                  <div className="bg-white border border-slate-200 rounded-lg p-2">
+                    <div className="text-lg font-bold text-rose-600">{stats.incorrect}</div>
+                    <div className="text-[10px] uppercase text-slate-500 font-semibold">Wrong</div>
+                  </div>
+                  <div className="bg-white border border-slate-200 rounded-lg p-2">
+                    <div className="text-lg font-bold text-amber-600">{stats.notMarked}</div>
+                    <div className="text-[10px] uppercase text-slate-500 font-semibold">Not Marked</div>
+                  </div>
+                  <div className="bg-white border border-slate-200 rounded-lg p-2">
+                    <div className="text-lg font-bold text-slate-800">{stats.avgSec}s</div>
+                    <div className="text-[10px] uppercase text-slate-500 font-semibold">Avg Time</div>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Series-by-Series Constellation Review */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
             <div className="flex items-center gap-2 mb-4">
-              <BarChart3 className="w-5 h-5 text-cyan-400" />
-              <h2 className="text-lg font-bold text-white">Series-by-Series Recall Review</h2>
+              <BarChart3 className="w-5 h-5 text-indigo-600" />
+              <h2 className="text-lg font-bold text-slate-900">Series-by-Series Constellation Review</h2>
             </div>
 
             {seriesResults.length === 0 ? (
-              <div className="text-center py-10 text-slate-500 text-sm border border-dashed border-slate-800 rounded-xl">
+              <div className="text-center py-10 text-slate-500 text-sm border border-dashed border-slate-300 rounded-xl bg-slate-50">
                 No full series were completed before the exam ended.
               </div>
             ) : (
-              <div className="space-y-4 max-h-[420px] overflow-y-auto pr-1">
+              <div className="space-y-4 max-h-[480px] overflow-y-auto pr-1">
                 {seriesResults.map((s) => (
                   <div
                     key={s.series}
-                    className="bg-slate-950/70 border border-slate-800 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4"
+                    className="bg-slate-50 border border-slate-200 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4"
                   >
                     <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-bold text-white">Series {s.series}</span>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-sm font-bold text-slate-900">Series {s.series}</span>
                         <span
-                          className={`text-xs font-semibold px-2 py-0.5 rounded-full ${
+                          className={`text-xs font-semibold px-2.5 py-0.5 rounded-full border ${
                             s.correctCount === DOTS_PER_SERIES
-                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                              : 'bg-slate-800 text-slate-300 border border-slate-700'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-white text-slate-700 border-slate-300'
                           }`}
                         >
                           {s.correctCount} / {DOTS_PER_SERIES} pts
                         </span>
                         {s.timedOut && (
-                          <span className="text-xs text-amber-400 font-medium">
+                          <span className="text-xs text-amber-600 font-semibold">
                             (Timed out — {s.notMarkedCount} Not Marked)
                           </span>
                         )}
                       </div>
-                      <p className="text-xs text-slate-400">
-                        Exact-order partial credit applied for each matching position.
+                      <p className="text-xs text-slate-600">
+                        Exact random 20-dot constellation used in Series {s.series}.
                       </p>
                     </div>
 
-                    {/* Mini Visual Comparison */}
-                    <div className="flex items-center gap-6">
-                      {/* Target Grid */}
+                    {/* Mini Constellation Comparison */}
+                    <div className="flex items-center gap-5">
+                      {/* Target Constellation */}
                       <div>
                         <p className="text-[10px] uppercase tracking-wider text-slate-500 mb-1.5 text-center font-semibold">
                           Target Order
                         </p>
-                        <div className="grid grid-cols-5 gap-1">
-                          {Array.from({ length: TOTAL_DOTS }, (_, idx) => {
+                        <div className="relative w-32 h-32 bg-white border border-slate-200 rounded-xl">
+                          {s.dotPositions.map((pos, idx) => {
                             const order = s.targetDots.indexOf(idx);
                             return (
                               <div
                                 key={idx}
-                                className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold ${
+                                style={{ left: `${pos.x}%`, top: `${pos.y}%` }}
+                                className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full flex items-center justify-center text-[9px] font-bold ${
                                   order !== -1
-                                    ? 'bg-cyan-500/25 border border-cyan-400 text-cyan-200'
-                                    : 'bg-slate-800/70 border border-slate-800'
+                                    ? 'w-5 h-5 bg-indigo-600 text-white z-10 shadow-sm'
+                                    : 'w-2 h-2 bg-slate-200'
                                 }`}
                               >
                                 {order !== -1 ? order + 1 : ''}
@@ -982,25 +1158,25 @@ export default function App() {
                         </div>
                       </div>
 
-                      {/* User Grid */}
+                      {/* User Mapped Constellation */}
                       <div>
                         <p className="text-[10px] uppercase tracking-wider text-slate-500 mb-1.5 text-center font-semibold">
                           Your Map
                         </p>
-                        <div className="grid grid-cols-5 gap-1">
-                          {Array.from({ length: TOTAL_DOTS }, (_, idx) => {
+                        <div className="relative w-32 h-32 bg-white border border-slate-200 rounded-xl">
+                          {s.dotPositions.map((pos, idx) => {
                             const order = s.userSequence.indexOf(idx);
-                            const isExactMatch =
-                              order !== -1 && s.targetDots[order] === idx;
+                            const isExactMatch = order !== -1 && s.targetDots[order] === idx;
                             return (
                               <div
                                 key={idx}
-                                className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold ${
+                                style={{ left: `${pos.x}%`, top: `${pos.y}%` }}
+                                className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full flex items-center justify-center text-[9px] font-bold ${
                                   order === -1
-                                    ? 'bg-slate-800/70 border border-slate-800'
+                                    ? 'w-2 h-2 bg-slate-200'
                                     : isExactMatch
-                                    ? 'bg-emerald-500/30 border border-emerald-400 text-emerald-200'
-                                    : 'bg-rose-500/30 border border-rose-400 text-rose-200'
+                                    ? 'w-5 h-5 bg-emerald-600 text-white z-10 shadow-sm'
+                                    : 'w-5 h-5 bg-rose-600 text-white z-10 shadow-sm'
                                 }`}
                               >
                                 {order !== -1 ? order + 1 : ''}
@@ -1021,7 +1197,7 @@ export default function App() {
   }
 
   // --------------------------------------------------------------------------
-  // RENDER: ACTIVE EXAM SCREEN
+  // RENDER: ACTIVE EXAM SCREEN (CLEAN WHITE THEME)
   // --------------------------------------------------------------------------
   const stepProgressPct = Math.max(0, Math.min(100, (stepTimeLeftMs / stepTotalMs) * 100));
   const stepSecondsDisplay = (stepTimeLeftMs / 1000).toFixed(1);
@@ -1031,85 +1207,106 @@ export default function App() {
 
   const phaseLabel =
     phase === 'dot_blink'
-      ? `Dot ${roundIndex + 1} of ${DOTS_PER_SERIES}`
+      ? `Round ${roundIndex + 1}/${DOTS_PER_SERIES} • Dot Blink`
       : phase === 'logic_1'
-      ? `Dot ${roundIndex + 1} • Logic Q1`
+      ? `Round ${roundIndex + 1}/${DOTS_PER_SERIES} • Switch Q1`
       : phase === 'logic_2'
-      ? `Dot ${roundIndex + 1} • Logic Q2`
+      ? `Round ${roundIndex + 1}/${DOTS_PER_SERIES} • Switch Q2`
       : 'Final Recall';
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
+    <div className="min-h-screen bg-white text-slate-900 flex flex-col">
       {/* Persistent Top Status Bar */}
-      <header className="w-full bg-slate-900/90 border-b border-slate-800 px-4 sm:px-6 py-3 sticky top-0 z-20 backdrop-blur">
-        <div className="max-w-4xl mx-auto flex items-center justify-between gap-3">
-          {/* Left: Series & Phase */}
-          <div className="flex items-center gap-2 sm:gap-3">
-            <span className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-xs font-bold text-cyan-400">
+      <header className="w-full bg-white/95 border-b border-slate-200 px-4 sm:px-6 py-3 sticky top-0 z-20 backdrop-blur">
+        <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2 sm:gap-4">
+          {/* Left: Series, Round & Adaptive Level Badge */}
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-xs font-bold text-slate-800">
               Series {seriesNumber}
             </span>
-            <span className="text-xs sm:text-sm font-semibold text-slate-200">
+            <span className="text-xs sm:text-sm font-semibold text-slate-700">
               {phaseLabel}
             </span>
+            <span
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-bold ${
+                currentLevel === 2
+                  ? 'bg-purple-50 border-purple-200 text-purple-700'
+                  : 'bg-blue-50 border-blue-200 text-blue-700'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              Level {currentLevel}
+            </span>
+            {correctStreak > 0 && (
+              <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-700 text-xs font-bold">
+                <Flame className="w-3.5 h-3.5 fill-amber-500 text-amber-500" />
+                {correctStreak}
+              </span>
+            )}
           </div>
 
           {/* Center: Global Countdown Timer */}
           <div
             className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl border font-mono text-base sm:text-lg font-bold tracking-wider ${
               globalUrgent
-                ? 'bg-rose-500/15 border-rose-500/50 text-rose-400 animate-pulse'
+                ? 'bg-rose-50 border-rose-300 text-rose-600 animate-pulse'
                 : globalWarning
-                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                : 'bg-slate-950 border-slate-700 text-white'
+                ? 'bg-amber-50 border-amber-300 text-amber-700'
+                : 'bg-slate-50 border-slate-200 text-slate-900'
             }`}
           >
             <Clock className="w-4 h-4" />
             <span>{formatMMSS(globalTimeLeftSec)}</span>
           </div>
 
-          {/* Right: End Early */}
-          <button
-            onClick={endExam}
-            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-300 flex items-center gap-1.5 transition-colors cursor-pointer"
-            title="End exam early and view current score"
-          >
-            <Flag className="w-3.5 h-3.5 text-slate-400" />
-            <span className="hidden sm:inline">End Early</span>
-          </button>
+          {/* Right: Live Score & End Early */}
+          <div className="flex items-center gap-2.5">
+            <div className="px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-700">
+              Score: {totalCombinedScore}
+            </div>
+            <button
+              onClick={endExam}
+              className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition-colors cursor-pointer"
+              title="End exam early and view current score"
+            >
+              <Flag className="w-3.5 h-3.5 text-slate-500" />
+              <span className="hidden sm:inline">End Early</span>
+            </button>
+          </div>
         </div>
       </header>
 
       {/* Main Centered Stage */}
       <main className="flex-1 flex flex-col items-center justify-center p-4 sm:p-6">
-        <div className="w-full max-w-xl bg-slate-900/90 border border-slate-800 rounded-2xl shadow-2xl p-5 sm:p-7 space-y-6">
+        <div className="w-full max-w-2xl bg-white border border-slate-200 rounded-2xl shadow-lg shadow-slate-200/60 p-5 sm:p-7 space-y-6">
           {/* Step Timer Bar */}
           <div className="space-y-2">
             <div className="flex items-center justify-between text-xs font-semibold">
-              <span className="uppercase tracking-wider text-slate-400">
+              <span className="uppercase tracking-wider text-slate-500">
                 {phase === 'dot_blink'
-                  ? 'Memorize Blinking Dot'
+                  ? 'Memorize Blinking Dot Position'
                   : phase === 'recall'
-                  ? 'Map Sequence in Exact Order'
-                  : 'Pattern Logic Check'}
+                  ? 'Map the 5 Dots in Exact Order'
+                  : `Switch-Challenge • Level ${currentQuestion?.level || currentLevel}`}
               </span>
               <span
                 className={`font-mono text-sm ${
-                  stepTimeLeftMs <= 2000 ? 'text-rose-400 font-bold' : 'text-cyan-400'
+                  stepTimeLeftMs <= 3000 ? 'text-rose-600 font-bold' : 'text-indigo-600 font-bold'
                 }`}
               >
                 {stepSecondsDisplay}s
               </span>
             </div>
-            <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+            <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden border border-slate-200/80">
               <div
                 className={`h-full transition-all duration-75 ease-linear rounded-full ${
-                  stepTimeLeftMs <= 2000
+                  stepTimeLeftMs <= 3000
                     ? 'bg-rose-500'
                     : phase === 'dot_blink'
-                    ? 'bg-cyan-400'
+                    ? 'bg-indigo-600'
                     : phase === 'recall'
-                    ? 'bg-emerald-400'
-                    : 'bg-blue-400'
+                    ? 'bg-emerald-500'
+                    : 'bg-blue-600'
                 }`}
                 style={{ width: `${stepProgressPct}%` }}
               />
@@ -1117,183 +1314,173 @@ export default function App() {
           </div>
 
           {/* ============================================================== */}
-          {/* PHASE 1: DOT BLINK (5 SECONDS)                                 */}
+          {/* PHASE 1: DOT BLINK (5 SECONDS — RANDOM 20-DOT CONSTELLATION)   */}
           {/* ============================================================== */}
           {phase === 'dot_blink' && (
-            <div className="flex flex-col items-center space-y-5 py-2">
-              <div className="grid grid-cols-5 gap-4 sm:gap-5 p-5 sm:p-6 bg-slate-950/80 border border-slate-800 rounded-2xl">
-                {Array.from({ length: TOTAL_DOTS }, (_, idx) => {
+            <div className="flex flex-col items-center space-y-4">
+              <div className="relative w-full max-w-md aspect-square bg-slate-50 border border-slate-200 rounded-2xl shadow-inner overflow-hidden">
+                {dotPositions.map((pos, idx) => {
                   const isTarget = idx === targetDots[roundIndex];
                   return (
                     <div
                       key={idx}
-                      className={`w-10 h-10 sm:w-12 sm:h-12 rounded-full transition-all duration-300 ${
-                        isTarget
-                          ? 'bg-cyan-400 shadow-[0_0_28px_rgba(34,211,238,0.9)] ring-4 ring-cyan-300/40 animate-pulse scale-110'
-                          : 'bg-slate-800/80 border border-slate-700/70'
-                      }`}
-                    />
+                      style={{ left: `${pos.x}%`, top: `${pos.y}%` }}
+                      className="absolute -translate-x-1/2 -translate-y-1/2"
+                    >
+                      {isTarget && (
+                        <span className="absolute inset-0 -m-2 rounded-full bg-indigo-500/35 animate-ping" />
+                      )}
+                      <div
+                        className={`relative rounded-full transition-all duration-300 ${
+                          isTarget
+                            ? 'w-9 h-9 sm:w-10 sm:h-10 bg-indigo-600 ring-4 ring-indigo-300 shadow-lg shadow-indigo-600/40 scale-110'
+                            : 'w-7 h-7 sm:w-8 sm:h-8 bg-white border-2 border-slate-300 shadow-xs'
+                        }`}
+                      />
+                    </div>
                   );
                 })}
               </div>
-              <p className="text-xs text-slate-400">
-                Observe the highlighted dot. Clicking is disabled during this phase.
+              <p className="text-xs text-slate-500 text-center">
+                Observe the highlighted dot ({roundIndex + 1} of {DOTS_PER_SERIES}). Clicking is disabled during this phase.
               </p>
             </div>
           )}
 
           {/* ============================================================== */}
-          {/* PHASE 2 & 3: LOGIC QUESTIONS (6 SECONDS EACH)                  */}
+          {/* PHASE 2 & 3: ADAPTIVE SWITCH-CHALLENGE (40 SECONDS EACH)       */}
           {/* ============================================================== */}
           {(phase === 'logic_1' || phase === 'logic_2') && currentQuestion && (
             <div className="space-y-5">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="text-base sm:text-lg font-bold text-white">
+                <h2 className="text-base sm:text-lg font-bold text-slate-900">
                   {currentQuestion.prompt}
                 </h2>
                 {feedbackState?.type === 'logic_incorrect' && (
-                  <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-500/20 border border-rose-500/40 text-rose-300 text-xs font-bold">
+                  <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-50 border border-rose-300 text-rose-700 text-xs font-bold">
                     <XCircle className="w-3.5 h-3.5" />
                     Incorrect
                   </span>
                 )}
               </div>
 
-              {/* Visual Stimulus */}
-              {currentQuestion.type === 'symmetry' && (
-                <div className="flex justify-center py-2">
-                  <div className="relative p-4 bg-slate-950 border border-slate-800 rounded-xl">
-                    {/* Subtle vertical symmetry axis guide */}
-                    <div className="absolute inset-y-2 left-1/2 -translate-x-1/2 w-px border-l border-dashed border-cyan-500/35 pointer-events-none" />
-                    <div className="grid grid-cols-4 gap-2">
-                      {currentQuestion.grid.map((filled, i) => (
-                        <div
-                          key={i}
-                          className={`w-10 h-10 sm:w-12 sm:h-12 rounded-lg transition-colors ${
-                            filled
-                              ? 'bg-cyan-400/90 shadow-inner shadow-cyan-200/40'
-                              : 'bg-slate-800/80 border border-slate-700/60'
-                          }`}
-                        />
-                      ))}
+              {/* Switch-Challenge Flow Diagram */}
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col items-center gap-3">
+                {/* Input Row */}
+                <div className="w-full max-w-sm bg-white border border-slate-200 rounded-xl py-3 px-4 flex flex-col items-center gap-1 shadow-xs">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    Input Order
+                  </span>
+                  {currentQuestion.hiddenPart === 'input' ? (
+                    <div className="h-9 flex items-center justify-center px-6 rounded-lg bg-indigo-50 border-2 border-dashed border-indigo-400 text-indigo-700 font-bold text-lg">
+                      ?
                     </div>
-                  </div>
+                  ) : (
+                    <ShapeRow shapes={currentQuestion.input} size={32} showIndices />
+                  )}
                 </div>
-              )}
 
-              {currentQuestion.type === 'odd_one_out' && (
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 py-1">
-                  {currentQuestion.tiles.map((tile, idx) => {
-                    const isSelectedWrong =
-                      feedbackState?.type === 'logic_incorrect' &&
-                      feedbackState.selectedIndex === idx;
-                    const isCorrectReveal =
-                      feedbackState?.type === 'logic_incorrect' &&
-                      feedbackState.correctIndex === idx;
+                <ArrowDown className="w-4 h-4 text-slate-400" />
 
-                    return (
-                      <button
-                        key={idx}
-                        onClick={() => handleSelectLogicOption(idx)}
-                        disabled={!!feedbackState}
-                        className={`p-3 rounded-xl border flex flex-col items-center gap-2 transition-all cursor-pointer ${
-                          isSelectedWrong
-                            ? 'bg-rose-500/20 border-rose-500 ring-2 ring-rose-500/40'
-                            : isCorrectReveal
-                            ? 'bg-emerald-500/15 border-emerald-400'
-                            : 'bg-slate-950 border-slate-800 hover:border-cyan-400/60 hover:bg-slate-900 active:scale-95'
-                        }`}
-                      >
-                        <div className="grid grid-cols-3 gap-1.5">
-                          {tile.grid.map((filled, cIdx) => (
-                            <div
-                              key={cIdx}
-                              className={`w-4 h-4 rounded-sm ${
-                                filled ? 'bg-amber-400' : 'bg-slate-800'
-                              }`}
-                            />
-                          ))}
-                        </div>
-                        <span className="text-xs font-semibold text-slate-400">
-                          {currentQuestion.options[idx]}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              {currentQuestion.type === 'sequence' && (
-                <div className="flex items-center justify-center flex-wrap gap-2 sm:gap-3 py-4 bg-slate-950 border border-slate-800 rounded-xl px-3">
-                  {currentQuestion.sequenceDisplay.map((item, idx) => (
-                    <React.Fragment key={idx}>
-                      <div
-                        className={`min-w-[44px] h-11 px-3 rounded-lg flex items-center justify-center font-mono text-lg sm:text-xl font-bold ${
-                          item === '?'
-                            ? 'bg-cyan-500/20 border-2 border-dashed border-cyan-400 text-cyan-300'
-                            : 'bg-slate-800 border border-slate-700 text-white'
-                        }`}
-                      >
-                        {item}
-                      </div>
-                      {idx < currentQuestion.sequenceDisplay.length - 1 && (
-                        <ArrowRight className="w-4 h-4 text-slate-600" />
-                      )}
-                    </React.Fragment>
-                  ))}
-                </div>
-              )}
-
-              {/* Answer Buttons (for Symmetry and Sequence; Odd-One-Out tiles are clickable directly) */}
-              {currentQuestion.type !== 'odd_one_out' && (
+                {/* Code 1 Box */}
                 <div
-                  className={`grid gap-3 ${
-                    currentQuestion.options.length === 2 ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-4'
+                  className={`px-5 py-2 rounded-xl font-mono text-xl font-extrabold tracking-[0.3em] border ${
+                    currentQuestion.hiddenPart === 'code1'
+                      ? 'bg-indigo-50 border-2 border-dashed border-indigo-400 text-indigo-700 tracking-normal'
+                      : 'bg-white border-slate-300 text-slate-900 shadow-xs'
                   }`}
                 >
-                  {currentQuestion.options.map((opt, idx) => {
-                    const isSelectedWrong =
-                      feedbackState?.type === 'logic_incorrect' &&
-                      feedbackState.selectedIndex === idx;
-                    const isCorrectReveal =
-                      feedbackState?.type === 'logic_incorrect' &&
-                      feedbackState.correctIndex === idx;
-
-                    return (
-                      <button
-                        key={idx}
-                        onClick={() => handleSelectLogicOption(idx)}
-                        disabled={!!feedbackState}
-                        className={`py-3.5 px-4 rounded-xl font-bold text-base border transition-all cursor-pointer ${
-                          isSelectedWrong
-                            ? 'bg-rose-500/25 border-rose-500 text-rose-200 ring-2 ring-rose-500/40'
-                            : isCorrectReveal
-                            ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
-                            : 'bg-slate-800 hover:bg-slate-700 border-slate-700 hover:border-cyan-400/60 text-white active:scale-[0.98]'
-                        }`}
-                      >
-                        {opt}
-                      </button>
-                    );
-                  })}
+                  {currentQuestion.hiddenPart === 'code1'
+                    ? '?'
+                    : currentQuestion.code1.join('')}
                 </div>
-              )}
+
+                {/* Level 2 Second Step */}
+                {currentQuestion.level === 2 && currentQuestion.code2 !== null && (
+                  <>
+                    <ArrowDown className="w-4 h-4 text-slate-400" />
+                    <div
+                      className={`px-5 py-2 rounded-xl font-mono text-xl font-extrabold tracking-[0.3em] border ${
+                        currentQuestion.hiddenPart === 'code2'
+                          ? 'bg-purple-50 border-2 border-dashed border-purple-400 text-purple-700 tracking-normal'
+                          : 'bg-white border-slate-300 text-slate-900 shadow-xs'
+                      }`}
+                    >
+                      {currentQuestion.hiddenPart === 'code2'
+                        ? '?'
+                        : currentQuestion.code2.join('')}
+                    </div>
+                  </>
+                )}
+
+                <ArrowDown className="w-4 h-4 text-slate-400" />
+
+                {/* Output Row */}
+                <div className="w-full max-w-sm bg-white border border-slate-200 rounded-xl py-3 px-4 flex flex-col items-center gap-1 shadow-xs">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    {currentQuestion.level === 2 ? 'Final Output Order' : 'Output Order'}
+                  </span>
+                  {currentQuestion.hiddenPart === 'output' ? (
+                    <div className="h-9 flex items-center justify-center px-6 rounded-lg bg-indigo-50 border-2 border-dashed border-indigo-400 text-indigo-700 font-bold text-lg">
+                      ?
+                    </div>
+                  ) : (
+                    <ShapeRow shapes={currentQuestion.output} size={32} />
+                  )}
+                </div>
+              </div>
+
+              {/* 4 Multiple-Choice Options */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {currentQuestion.options.map((opt, idx) => {
+                  const isSelectedWrong =
+                    feedbackState?.type === 'logic_incorrect' &&
+                    feedbackState.selectedIndex === idx;
+                  const isCorrectReveal =
+                    feedbackState?.type === 'logic_incorrect' &&
+                    feedbackState.correctIndex === idx;
+
+                  return (
+                    <button
+                      key={idx}
+                      onClick={() => handleSelectLogicOption(idx)}
+                      disabled={!!feedbackState}
+                      className={`py-3.5 px-4 rounded-xl border-2 flex items-center justify-center transition-all cursor-pointer ${
+                        isSelectedWrong
+                          ? 'bg-rose-50 border-rose-500 ring-2 ring-rose-200'
+                          : isCorrectReveal
+                          ? 'bg-emerald-50 border-emerald-500'
+                          : 'bg-white hover:bg-slate-50 border-slate-200 hover:border-indigo-400 active:scale-[0.98] shadow-xs'
+                      }`}
+                    >
+                      {currentQuestion.optionType === 'code' ? (
+                        <span className="font-mono text-xl font-extrabold tracking-[0.28em] text-slate-900">
+                          {(opt as number[]).join('')}
+                        </span>
+                      ) : (
+                        <ShapeRow shapes={opt as Shape[]} size={28} />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
 
           {/* ============================================================== */}
-          {/* PHASE 4: FINAL RECALL (10 SECONDS)                             */}
+          {/* PHASE 4: FINAL RECALL (10 SECONDS — SAME 20-DOT CONSTELLATION) */}
           {/* ============================================================== */}
           {phase === 'recall' && (
-            <div className="flex flex-col items-center space-y-5">
-              <div className="w-full flex items-center justify-between gap-2">
-                <p className="text-sm font-medium text-slate-300">
-                  Selected: <strong className="text-cyan-400">{userRecallSequence.length}</strong> /{' '}
+            <div className="flex flex-col items-center space-y-4">
+              <div className="w-full max-w-md flex items-center justify-between gap-2">
+                <p className="text-sm font-semibold text-slate-700">
+                  Selected:{' '}
+                  <strong className="text-indigo-600">{userRecallSequence.length}</strong> /{' '}
                   {DOTS_PER_SERIES}
                 </p>
 
                 {feedbackState?.type === 'recall_feedback' ? (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs font-bold">
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-50 border border-amber-300 text-amber-700 text-xs font-bold">
                     <AlertCircle className="w-3.5 h-3.5" />
                     {feedbackState.correctCount}/{DOTS_PER_SERIES} Correct
                   </span>
@@ -1301,7 +1488,7 @@ export default function App() {
                   <button
                     onClick={handleClearRecall}
                     disabled={userRecallSequence.length === 0 || !!feedbackState}
-                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-semibold text-slate-300 flex items-center gap-1.5 transition-colors cursor-pointer"
+                    className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-40 text-xs font-semibold text-slate-700 border border-slate-200 flex items-center gap-1.5 transition-colors cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     Clear
@@ -1309,26 +1496,26 @@ export default function App() {
                 )}
               </div>
 
-              <div className="grid grid-cols-5 gap-4 sm:gap-5 p-5 sm:p-6 bg-slate-950/80 border border-slate-800 rounded-2xl">
-                {Array.from({ length: TOTAL_DOTS }, (_, idx) => {
+              <div className="relative w-full max-w-md aspect-square bg-slate-50 border border-slate-200 rounded-2xl shadow-inner overflow-hidden">
+                {dotPositions.map((pos, idx) => {
                   const seqIdx = userRecallSequence.indexOf(idx);
                   const isSelected = seqIdx !== -1;
 
                   let dotClasses =
-                    'bg-slate-800/80 border-2 border-slate-700 hover:border-cyan-400/70 hover:bg-slate-800 text-transparent';
+                    'w-8 h-8 sm:w-9 sm:h-9 bg-white border-2 border-slate-300 hover:border-indigo-500 hover:bg-indigo-50 text-transparent shadow-xs';
 
                   if (feedbackState?.type === 'recall_feedback') {
                     if (isSelected) {
                       const isExact = feedbackState.targetSequence[seqIdx] === idx;
                       dotClasses = isExact
-                        ? 'bg-emerald-500/30 border-2 border-emerald-400 text-emerald-200 ring-4 ring-emerald-500/25'
-                        : 'bg-rose-500/30 border-2 border-rose-500 text-rose-200 ring-4 ring-rose-500/25';
+                        ? 'w-9 h-9 sm:w-10 sm:h-10 bg-emerald-600 border-2 border-emerald-700 text-white ring-4 ring-emerald-200 z-10'
+                        : 'w-9 h-9 sm:w-10 sm:h-10 bg-rose-600 border-2 border-rose-700 text-white ring-4 ring-rose-200 z-10';
                     } else {
-                      dotClasses = 'bg-slate-800/50 border-2 border-slate-800 text-transparent';
+                      dotClasses = 'w-7 h-7 sm:w-8 sm:h-8 bg-white/70 border-2 border-slate-200 text-transparent';
                     }
                   } else if (isSelected) {
                     dotClasses =
-                      'bg-cyan-500 border-2 border-cyan-300 text-slate-950 shadow-lg shadow-cyan-500/30 scale-105';
+                      'w-9 h-9 sm:w-10 sm:h-10 bg-indigo-600 border-2 border-indigo-700 text-white shadow-md shadow-indigo-600/30 scale-105 z-10';
                   }
 
                   return (
@@ -1336,7 +1523,8 @@ export default function App() {
                       key={idx}
                       onClick={() => handleRecallDotClick(idx)}
                       disabled={!!feedbackState || isSelected}
-                      className={`w-10 h-10 sm:w-12 sm:h-12 rounded-full flex items-center justify-center font-bold text-base sm:text-lg transition-all cursor-pointer ${dotClasses}`}
+                      style={{ left: `${pos.x}%`, top: `${pos.y}%` }}
+                      className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full flex items-center justify-center font-bold text-sm sm:text-base transition-all cursor-pointer ${dotClasses}`}
                       aria-label={`Dot ${idx + 1}`}
                     >
                       {isSelected ? seqIdx + 1 : ''}
@@ -1345,8 +1533,8 @@ export default function App() {
                 })}
               </div>
 
-              <p className="text-xs text-slate-400 text-center">
-                Tap the 5 dots in the exact order they blinked. Auto-submits on the 5th selection.
+              <p className="text-xs text-slate-500 text-center">
+                Map the 5 dots in the exact order they blinked. Auto-submits on the 5th selection.
               </p>
             </div>
           )}

@@ -6,76 +6,18 @@
 }
 
 :root {
-  color-scheme: dark;
-  --bg-canvas: #0a0d12;
-  --bg-surface: #11161f;
-  --bg-surface-elevated: #171e2a;
-  --border-subtle: rgba(148, 163, 184, 0.14);
-  --border-strong: rgba(148, 163, 184, 0.28);
-  --text-primary: #f1f5f9;
-  --text-secondary: #94a3b8;
-  --text-muted: #64748b;
-  --accent-primary: #38bdf8;
-  --accent-success: #34d399;
-  --accent-error: #f43f5e;
-  --accent-warning: #fbbf24;
+  color-scheme: light;
 }
 
 html,
 body,
 #root {
   min-height: 100%;
-  background-color: var(--bg-canvas);
-  color: var(--text-primary);
+  background-color: #ffffff;
+  color: #0f172a;
   font-family: var(--font-sans);
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
-}
-
-@keyframes dot-pulse {
-  0%, 100% {
-    transform: scale(1);
-    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.65), 0 0 24px rgba(56, 189, 248, 0.5);
-  }
-  50% {
-    transform: scale(1.16);
-    box-shadow: 0 0 0 12px rgba(56, 189, 248, 0), 0 0 36px rgba(56, 189, 248, 0.85);
-  }
-}
-
-.animate-dot-pulse {
-  animation: dot-pulse 1s cubic-bezier(0.4, 0, 0.6, 1) infinite;
-}
-
-@keyframes dot-shake {
-  0%, 100% { transform: translateX(0); }
-  20% { transform: translateX(-4px); }
-  40% { transform: translateX(4px); }
-  60% { transform: translateX(-3px); }
-  80% { transform: translateX(3px); }
-}
-
-.animate-dot-shake {
-  animation: dot-shake 0.35s ease-in-out;
-}
-
-/* Custom subtle scrollbar for series review */
-.custom-scrollbar::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-
-.custom-scrollbar::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.custom-scrollbar::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.2);
-  border-radius: 9999px;
-}
-
-.custom-scrollbar::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.35);
 }
